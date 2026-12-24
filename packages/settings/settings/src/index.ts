@@ -223,9 +223,36 @@ function inheritedConfig(runtime: Fiber['runtime'] & object, inherited: unknown)
 export class SettingsForms extends Service {
   static inject = ['configEditor', 'profileContext']
   private revisions = new Map<string, { raw: string | undefined; revision: number; ns: SettingsNamespace; autoGenerate: boolean }>()
+  private readonly schemaCache = new WeakMap<object, { schemaJson: unknown; schemaJsonString: string; form: z | undefined; formJson: unknown }>()
+  private readonly entryCache = new Map<string, {
+    fiberUid: number
+    schema: z
+    configKey: string
+    autoGenerate: boolean
+    effectiveKey: string
+    inheritedKey: string
+    overrideKey: string
+    plain: SettingsDescriptor
+    redacted: SettingsDescriptor
+  }>()
   private closed = false
   private scheduled = false
   private readonly presentations = new Map<Fiber, { auto?: boolean }>()
+
+  private cachedSchemaInfo(schema: z): { schemaJson: unknown; schemaJsonString: string; form: z | undefined; formJson: unknown } {
+    const cached = this.schemaCache.get(schema)
+    if (cached !== undefined) return cached
+    const schemaJson = schema.toJSON()
+    const form = volatileForm(schema)
+    const info = {
+      schemaJson,
+      schemaJsonString: JSON.stringify(schemaJson),
+      form,
+      formJson: form === undefined ? undefined : form.toJSON(),
+    }
+    this.schemaCache.set(schema, info)
+    return info
+  }
 
   constructor(private readonly ownerContext: Context) {
     super(ownerContext, 'settings')
@@ -307,10 +334,12 @@ export class SettingsForms extends Service {
       const schema = this.schema(entry)
       if (schema === undefined || entry.fiber === undefined
         || entry.fiber.runtime === null || entry.fiber.state !== FiberState.ACTIVE) return []
-      const form = volatileForm(schema)
+      const schemaInfo = this.cachedSchemaInfo(schema)
+      const form = schemaInfo.form
       if (form === undefined) return []
       active.add(entry.id)
-      const raw = JSON.stringify([entry.fiber.uid, schema.toJSON(), entry.options.config ?? {}])
+      const configKey = JSON.stringify(entry.options.config ?? {})
+      const raw = `[${entry.fiber.uid},${schemaInfo.schemaJsonString},${configKey}]`
       const autoGenerate = this.presentations.get(entry.fiber.ctx.fiber)?.auto ?? true
       const previous = this.revisions.get(entry.id)
       const revision = previous === undefined ? 0 : previous.revision + Number(previous.raw !== raw)
@@ -318,28 +347,138 @@ export class SettingsForms extends Service {
       if (previous?.raw !== raw || previous.autoGenerate !== autoGenerate) {
         this.ownerContext.emit('settings/document-updated', entry.options.id as SettingsNamespace, revision)
       }
-      const value = projectForm(form, plainConfig(entry.fiber.effectiveConfig))
+      const effectivePlain = plainConfig(entry.fiber.effectiveConfig)
+      const effectiveKey = JSON.stringify(effectivePlain)
+      const inheritedKey = JSON.stringify(inherited)
+      const overrideKey = JSON.stringify(override)
+      const cached = this.entryCache.get(entry.id)
+      if (
+        cached !== undefined
+        && cached.fiberUid === entry.fiber.uid
+        && cached.schema === schema
+        && cached.configKey === configKey
+        && cached.autoGenerate === autoGenerate
+        && cached.effectiveKey === effectiveKey
+        && cached.inheritedKey === inheritedKey
+        && cached.overrideKey === overrideKey
+      ) {
+        return [structuredClone(options?.redactSecrets ? cached.redacted : cached.plain)]
+      }
+      const value = projectForm(form, effectivePlain)
       // Inherited layers omit profile fields, so only interpolate and validate them, without the running fiber's config hooks.
       const resolved: unknown = interpolate(entry.fiber.ctx, inherited)
       const base = projectForm(form, plainConfig(inheritedConfig(entry.fiber.runtime, resolved)))
       const user = projectForm(form, override)
       const redacted = redactSecrets(form as z<never>, value)
-      return [{
+      const plain: SettingsDescriptor = {
         autoGenerate,
-        ns: entry.options.id as SettingsNamespace, schema: form.toJSON(), revision, applies: 'live' as const,
-        value: options?.redactSecrets ? redacted.value : value,
-        base: options?.redactSecrets ? redactSecrets(form as z<never>, base).value : base,
-        user: options?.redactSecrets ? redactSecrets(form as z<never>, user).value : user,
-        ...options?.redactSecrets ? { secrets: redacted.secrets } : {},
-      }]
+        ns: entry.options.id as SettingsNamespace,
+        schema: schemaInfo.formJson,
+        revision,
+        applies: 'live' as const,
+        value,
+        base,
+        user,
+      }
+      const redactedDescriptor: SettingsDescriptor = {
+        autoGenerate,
+        ns: entry.options.id as SettingsNamespace,
+        schema: schemaInfo.formJson,
+        revision,
+        applies: 'live' as const,
+        value: redacted.value,
+        base: redactSecrets(form as z<never>, base).value,
+        user: redactSecrets(form as z<never>, user).value,
+        secrets: redacted.secrets,
+      }
+      this.entryCache.set(entry.id, {
+        fiberUid: entry.fiber.uid,
+        schema,
+        configKey,
+        autoGenerate,
+        effectiveKey,
+        inheritedKey,
+        overrideKey,
+        plain,
+        redacted: redactedDescriptor,
+      })
+      return [structuredClone(options?.redactSecrets ? redactedDescriptor : plain)]
     })
     for (const [id, previous] of this.revisions) {
       if (active.has(id) || previous.raw === undefined) continue
+      this.entryCache.delete(id)
       const revision = previous.revision + 1
       this.revisions.set(id, { ...previous, raw: undefined, revision })
       this.ownerContext.emit('settings/document-updated', previous.ns, revision)
     }
     return descriptors
+  }
+
+  /** Read a single active plugin namespace's descriptor without building unrelated forms.
+   * @param ns Profile entry id.
+   * @param options Redaction required for remote callers.
+   * @returns The matching descriptor, or undefined when absent/inactive.
+   */
+  describeNamespace(ns: string, options?: SettingsDescribeOptions): SettingsDescriptor | undefined {
+    const row = this.ownerContext.configEditor.configuration().find(({ entry }) => entry.options.id === ns)
+    if (row === undefined) return undefined
+    const { entry, inherited, override } = row
+    const schema = this.schema(entry)
+    if (schema === undefined || entry.fiber === undefined
+      || entry.fiber.runtime === null || entry.fiber.state !== FiberState.ACTIVE) return undefined
+    const schemaInfo = this.cachedSchemaInfo(schema)
+    const form = schemaInfo.form
+    if (form === undefined) return undefined
+    const configKey = JSON.stringify(entry.options.config ?? {})
+    const raw = `[${entry.fiber.uid},${schemaInfo.schemaJsonString},${configKey}]`
+    const autoGenerate = this.presentations.get(entry.fiber.ctx.fiber)?.auto ?? true
+    const previous = this.revisions.get(entry.id)
+    const revision = previous === undefined ? 0 : previous.revision + Number(previous.raw !== raw)
+    const effectivePlain = plainConfig(entry.fiber.effectiveConfig)
+    const effectiveKey = JSON.stringify(effectivePlain)
+    const inheritedKey = JSON.stringify(inherited)
+    const overrideKey = JSON.stringify(override)
+    const cached = this.entryCache.get(entry.id)
+    if (
+      cached !== undefined
+      && cached.fiberUid === entry.fiber.uid
+      && cached.schema === schema
+      && cached.configKey === configKey
+      && cached.autoGenerate === autoGenerate
+      && cached.effectiveKey === effectiveKey
+      && cached.inheritedKey === inheritedKey
+      && cached.overrideKey === overrideKey
+    ) {
+      return structuredClone(options?.redactSecrets ? cached.redacted : cached.plain)
+    }
+    const value = projectForm(form, effectivePlain)
+    const resolved: unknown = interpolate(entry.fiber.ctx, inherited)
+    const base = projectForm(form, plainConfig(inheritedConfig(entry.fiber.runtime, resolved)))
+    const user = projectForm(form, override)
+    const redacted = redactSecrets(form as z<never>, value)
+    const descriptor: SettingsDescriptor = options?.redactSecrets
+      ? {
+          autoGenerate,
+          ns: entry.options.id as SettingsNamespace,
+          schema: schemaInfo.formJson,
+          revision,
+          applies: 'live' as const,
+          value: redacted.value,
+          base: redactSecrets(form as z<never>, base).value,
+          user: redactSecrets(form as z<never>, user).value,
+          secrets: redacted.secrets,
+        }
+      : {
+          autoGenerate,
+          ns: entry.options.id as SettingsNamespace,
+          schema: schemaInfo.formJson,
+          revision,
+          applies: 'live' as const,
+          value,
+          base,
+          user,
+        }
+    return structuredClone(descriptor)
   }
 
   /** Merge editable fields into an entry's config.

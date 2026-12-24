@@ -7,7 +7,7 @@
  */
 
 import { pathToFileURL } from 'node:url'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { inspect, parseEnv } from 'node:util'
 import { captureStartupComposition, type StartupCompositionDiagnostic } from './startup-diagnostics.ts'
 export type { StartupCompositionDiagnostic, StartupPluginState, StartupServiceState } from './startup-diagnostics.ts'
@@ -532,15 +532,64 @@ async function resume(ctx: Context, invalidated: readonly Entry[]): Promise<void
  * @param file - absolute path of the patch file.
  * @returns the parsed patches, or `undefined` when the file does not exist.
  */
-export function loadOptionalPatches(binName: string, file: string): PatchOptions[] | undefined {
+interface CachedPatchList {
+  mtimeMs: number
+  size: number
+  ctimeMs: number
+  ino: number
+  patches: PatchOptions[]
+}
+
+const PATCH_LIST_CACHE_LIMIT = 256
+const patchListCache = new Map<string, CachedPatchList>()
+
+function readCachedPatchList(
+  binName: string, file: string, label: 'patches' | 'overlay', optional: boolean,
+): PatchOptions[] | undefined {
+  const key = resolve(file)
+  let stat: ReturnType<typeof statSync>
+  try {
+    stat = statSync(key)
+  } catch (error) {
+    patchListCache.delete(key)
+    if (optional && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined
+    throw new Error(`${binName}: failed to read ${label} ${file}: ${String(error)}`)
+  }
+  const cached = patchListCache.get(key)
+  if (
+    cached !== undefined
+    && cached.mtimeMs === stat.mtimeMs
+    && cached.size === stat.size
+    && cached.ctimeMs === stat.ctimeMs
+    && cached.ino === stat.ino
+  ) {
+    return structuredClone(cached.patches)
+  }
   let content: string
   try {
-    content = readFileSync(file, 'utf8')
+    content = readFileSync(key, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined
-    throw new Error(`${binName}: failed to read patches ${file}: ${String(error)}`)
+    patchListCache.delete(key)
+    if (optional && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined
+    throw new Error(`${binName}: failed to read ${label} ${file}: ${String(error)}`)
   }
-  return parsePatchList(binName, file, content, 'patches')
+  const patches = parsePatchList(binName, file, content, label)
+  if (!patchListCache.has(key) && patchListCache.size >= PATCH_LIST_CACHE_LIMIT) {
+    const oldest = patchListCache.keys().next().value
+    if (oldest !== undefined) patchListCache.delete(oldest)
+  }
+  patchListCache.set(key, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    ctimeMs: stat.ctimeMs,
+    ino: stat.ino,
+    patches: structuredClone(patches),
+  })
+  return patches
+}
+
+export function loadOptionalPatches(binName: string, file: string): PatchOptions[] | undefined {
+  return readCachedPatchList(binName, file, 'patches', true)
 }
 
 /**
@@ -553,13 +602,7 @@ export function loadOptionalPatches(binName: string, file: string): PatchOptions
  * @returns the parsed patch list.
  */
 export function loadOverlayPatches(binName: string, file: string): PatchOptions[] {
-  let content: string
-  try {
-    content = readFileSync(file, 'utf8')
-  } catch (error) {
-    throw new Error(`${binName}: failed to read overlay ${file}: ${String(error)}`)
-  }
-  return parsePatchList(binName, file, content, 'overlay')
+  return readCachedPatchList(binName, file, 'overlay', false)!
 }
 
 /** Convert inserted filesystem paths to file URLs, anchoring relative paths beside the patch; keep assertion names literal. */

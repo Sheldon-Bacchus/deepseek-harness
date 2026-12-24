@@ -35,13 +35,33 @@ export async function apply(ctx: Context, input: PluginConfig): Promise<void> {
   )
   if (standalone) throw new TimelineError('Disable the standalone Timeline plugin before enabling experimental Timeline.', 'TIMELINE_PLUGIN_CONFLICT')
   let browserLanguage: OutputLanguage | undefined
-  const config = liveConfig(input, () => {
-    const locale = ctx.get('settings')?.describe({ redactSecrets: true }).find(item => item.ns === 'locale')
+  let localeLoaded = false
+  let cachedLocalePreference: string | undefined
+  const refreshLocalePreference = (): void => {
+    const settings = ctx.get('settings')
+    if (settings === undefined) {
+      localeLoaded = false
+      cachedLocalePreference = undefined
+      return
+    }
+    const describeNamespace = (settings as { describeNamespace?: (ns: string, opts?: { redactSecrets?: boolean }) => { ns: string; value: unknown } | undefined }).describeNamespace
+    const locale = typeof describeNamespace === 'function'
+      ? describeNamespace.call(settings, 'locale', { redactSecrets: true })
+      : settings.describe({ redactSecrets: true }).find(item => item.ns === 'locale')
     const value: unknown = locale?.value
-    return typeof value === 'object' && value !== null && 'preference' in value &&
+    cachedLocalePreference = typeof value === 'object' && value !== null && 'preference' in value &&
       typeof value.preference === 'string'
       ? value.preference
-      : browserLanguage ?? Intl.DateTimeFormat().resolvedOptions().locale
+      : undefined
+    localeLoaded = true
+  }
+  // Settings already forwards app-boot/config-reload into settings/document-updated.
+  ctx.on('settings/document-updated', (ns) => {
+    if (ns === 'locale' || ns === undefined) refreshLocalePreference()
+  })
+  const config = liveConfig(input, () => {
+    if (!localeLoaded) refreshLocalePreference()
+    return cachedLocalePreference ?? browserLanguage ?? Intl.DateTimeFormat().resolvedOptions().locale
   })
   const projection = await registerProjection(ctx)
   const storage = new TimelineStorage(ctx, projection, config, (language) => { browserLanguage = language })
