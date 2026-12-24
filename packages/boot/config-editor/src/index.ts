@@ -1,5 +1,5 @@
 /** Profile and home patch configuration edits, serialized with Loader hot reload. */
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -50,12 +50,37 @@ interface HomeLayer {
   patches: PatchOptions[]
 }
 
+interface ConfigSnapshot {
+  profile: ReturnType<typeof loadProfileDirectory>
+  home: PatchOptions[]
+  index: ReturnType<typeof applyEntryPatches>['index']
+  prefix: PatchOptions[]
+}
+
+function statSignature(files: readonly string[]): string {
+  const parts: string[] = []
+  for (const file of files) {
+    try {
+      const stat = statSync(file)
+      parts.push(`${file}:${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.ino}`)
+    } catch {
+      parts.push(`${file}:missing`)
+    }
+  }
+  return parts.join('|')
+}
+
 /** Persist complete raw configs and profile rows, and apply them through the normal Loader path. */
 export class ConfigEditor extends Service {
   static inject = ['loader', 'profileContext']
+  private loadedCache: { signature: string; files: string[]; value: ConfigSnapshot } | undefined
 
   constructor(private readonly ownerContext: Context) {
     super(ownerContext, 'configEditor')
+  }
+
+  private invalidateLoadCache(): void {
+    this.loadedCache = undefined
   }
 
   /** The active profile's patch file. */
@@ -93,25 +118,67 @@ export class ConfigEditor extends Service {
         if (!composed.has(row.id)) composed.set(row.id, row)
       }
     }
+    // Batch inherited composition per target layer so N overridden non-group entries trigger
+    // one composeEntries() pass per layer instead of N full layer compositions.
+    const batchedInherited = new Map<Entry, Record<string, unknown>>()
+    const byLayer = new Map<PatchOptions[], Array<{ entry: Entry; target: Target }>>()
+    for (const { entry, target, override } of targets) {
+      if (override === undefined || entry.options.group) continue
+      const bucket = byLayer.get(target.layer)
+      if (bucket !== undefined) bucket.push({ entry, target })
+      else byLayer.set(target.layer, [{ entry, target }])
+    }
+    for (const [layer, items] of byLayer) {
+      if (items.length <= 1) continue
+      const below = items[0]!.target.below
+      const stripped = layer.map((patch) => {
+        if (!items.some(item => overridesConfig(patch, item.entry))) return patch
+        const rest = { ...patch }; Reflect.deleteProperty(rest, 'config')
+        return rest
+      })
+      const rows = new Map<string, EntryOptions>()
+      for (const row of flatten(composeEntries([...below, stripped]))) {
+        if (!rows.has(row.id)) rows.set(row.id, row)
+      }
+      for (const { entry } of items) {
+        batchedInherited.set(entry, (rows.get(entry.options.id)?.config ?? {}) as Record<string, unknown>)
+      }
+    }
     return targets.map(({ entry, target, override }) => {
+      const baseConfig = override !== undefined
+        ? (batchedInherited.has(entry)
+          ? structuredClone(batchedInherited.get(entry)!)
+          : inherited(entry, target))
+        : structuredClone((composed.get(entry.options.id)?.config ?? {}) as Record<string, unknown>)
       return {
         entry,
-        inherited: override !== undefined
-          ? inherited(entry, target)
-          : structuredClone((composed.get(entry.options.id)?.config ?? {}) as Record<string, unknown>),
+        inherited: baseConfig,
         override: structuredClone((override?.config ?? {}) as Record<string, unknown>),
         inserted: inserted.has(entry.options.id),
       }
     })
   }
 
-  private load() {
+  private load(): ConfigSnapshot {
     const context = this.ownerContext.profileContext
+    if (this.loadedCache !== undefined) {
+      if (statSignature(this.loadedCache.files) === this.loadedCache.signature) {
+        return this.loadedCache.value
+      }
+    }
     const profile = loadProfileDirectory('dsh', context.dir, context.installAnchor)
     const home = loadOptionalPatches('dsh', this.homePatchPath) ?? []
     const prefix = [...profile.layers.flatMap(layer => layer.patches), ...profile.patches]
     const { index } = applyEntryPatches([], structuredClone([...prefix, ...home]))
-    return { profile, home, index, prefix }
+    const value: ConfigSnapshot = { profile, home, index, prefix }
+    const files = [
+      join(context.dir, 'package.json'),
+      profile.patchPath,
+      this.homePatchPath,
+      ...profile.layers.flatMap(layer => layer.patchPaths),
+    ]
+    this.loadedCache = { signature: statSignature(files), files, value }
+    return value
   }
 
   /** Select the home patch only when Loader records that it overrides an entry declared below it. */
@@ -343,14 +410,18 @@ export class ConfigEditor extends Service {
     for (const [id, config] of expected) {
       if (!isDeepStrictEqual(effective.find(row => row.id === id)?.config ?? {}, config)) throw overridden(id)
     }
+    this.invalidateLoadCache()
     await writeFileAtomic(path, text, { mode: 0o600 })
+    this.invalidateLoadCache()
     try {
       await this.reconcile(patches, [...expected.keys()])
     } catch (error) {
       if (home !== undefined && readFileSync(path, 'utf8') !== text) {
         throw new Error('The home patch changed after the write was rejected; reload to apply the current file', { cause: error })
       }
+      this.invalidateLoadCache()
       await writeFileAtomic(path, before, { mode: 0o600 })
+      this.invalidateLoadCache()
       // A row that already failed before the write fails again under the prior patches; the caller needs the rejection of its own write.
       await this.reconcile(beforePatches).catch((restoreError: unknown) => {
         this.ownerContext.logger.warn('Prior profile patches did not reconcile after a rejected write', restoreError)
