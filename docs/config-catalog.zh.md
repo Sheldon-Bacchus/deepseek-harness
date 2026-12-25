@@ -4100,6 +4100,10 @@ export interface Config {
   executionMode?: 'per-call' | 'persistent-in-memory' | 'vm-script'
   /** Retain a Script process and context per stateOwner; only supported with executionMode: vm-script. */
   scriptPersistence?: boolean
+  /** Release retained workers after this many idle milliseconds. Omit to keep them without a time limit. */
+  idleTimeoutMs?: number
+  /** Maximum idle workers per runtime, evicting the least recently used first. Omit for no count limit. */
+  maxIdleWorkers?: number
   /**
    * Run persistent-in-memory programs as scoped REPL statements whose later calls receive copies of earlier top-level bindings;
    * omitted, it is `SCOPED_REPL_BY_DEFAULT` from configuration.ts, currently true, with persistent-in-memory and false otherwise.

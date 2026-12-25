@@ -61,6 +61,9 @@ export class ProgramWorker {
   /** Whether termination succeeded and this process no longer needs cleanup retries. */
   get cleanupComplete(): boolean { return this.closed && !this.cleanupPending }
 
+  /** A later call can reserve this worker before the previous caller resumes. */
+  get idle(): boolean { return !this.running && !this.closed }
+
   /**
    * Own one process under a fixed file policy.
    * @param ctx - Provider execution services.

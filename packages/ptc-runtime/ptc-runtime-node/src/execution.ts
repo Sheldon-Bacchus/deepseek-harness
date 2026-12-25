@@ -45,6 +45,7 @@ export function createExecution(
 class NodeExecution {
   private readonly owners = new WeakMap<object, ProgramWorker>()
   private readonly workers = new Set<ProgramWorker>()
+  private readonly idle = new Map<object, NodeJS.Timeout | undefined>()
 
   /**
    * Own process instances and optional owner lookup for one provider.
@@ -111,13 +112,38 @@ class NodeExecution {
         ...spec.sandboxPolicy.additionalWritableRoots === undefined
           ? {}
           : { additionalWritableRoots: [...spec.sandboxPolicy.additionalWritableRoots] },
-      }, this.processes, this.mode, owner === undefined ? undefined : () => { this.stateLost(owner) }, initialization)
+      }, this.processes, this.mode, owner === undefined ? undefined : () => {
+        this.removeIdle(owner)
+        this.stateLost(owner)
+      }, initialization)
       this.workers.add(worker)
       if (owner !== undefined) this.owners.set(owner, worker)
     }
+    if (owner !== undefined) this.removeIdle(owner)
     try { return await worker.run(spec, bindings) } finally {
       if (worker.cleanupComplete) this.workers.delete(worker)
+      else if (owner !== undefined && worker.idle) this.trackIdle(owner)
     }
+  }
+
+  private removeIdle(owner: object): void {
+    clearTimeout(this.idle.get(owner))
+    this.idle.delete(owner)
+  }
+
+  private trackIdle(owner: object): void {
+    const { idleTimeoutMs, maxIdleWorkers } = this.config
+    if (idleTimeoutMs === undefined && maxIdleWorkers === undefined) return
+    const timer = idleTimeoutMs === undefined ? undefined : setTimeout(() => { this.evict(owner) }, idleTimeoutMs).unref()
+    this.idle.set(owner, timer)
+    if (maxIdleWorkers !== undefined && this.idle.size > maxIdleWorkers) {
+      const oldest = this.idle.keys().next()
+      if (!oldest.done) this.evict(oldest.value)
+    }
+  }
+
+  private evict(owner: object): void {
+    void this.release(owner).catch((error: unknown) => { this.ctx.logger.warn(error) })
   }
 
   /**
