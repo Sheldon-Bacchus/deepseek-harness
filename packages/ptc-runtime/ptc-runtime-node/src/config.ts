@@ -2,7 +2,7 @@
 import z from '@deepseek-ai/schemastery'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import type { LaunchConfig } from './launch.ts'
-import { resolvePersistentExecution } from './configuration.ts'
+import { DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_IDLE_WORKERS, resolvePersistentExecution } from './configuration.ts'
 
 /** Deployment-varying runtime bounds and launch choices. */
 export interface Config {
@@ -12,6 +12,16 @@ export interface Config {
   executionMode?: 'per-call' | 'persistent-in-memory' | 'vm-script'
   /** Retain a Script process and context per stateOwner; only supported with executionMode: vm-script. */
   scriptPersistence?: boolean
+  /**
+   * Release retained workers after this many idle milliseconds; omitted falls back to
+   * `DEFAULT_IDLE_TIMEOUT_MS` in configuration.ts (`undefined`).
+   */
+  idleTimeoutMs?: number
+  /**
+   * Maximum idle workers per runtime, evicting the least recently used first; omitted falls back to
+   * `DEFAULT_MAX_IDLE_WORKERS` in configuration.ts (`undefined`).
+   */
+  maxIdleWorkers?: number
   /**
    * Run persistent-in-memory programs as scoped REPL statements whose later calls receive copies of earlier top-level bindings;
    * omitted, it is `SCOPED_REPL_BY_DEFAULT` from configuration.ts, currently true, with persistent-in-memory and false otherwise.
@@ -45,11 +55,13 @@ export interface Config {
 }
 
 /** Configuration after Loader defaults and executable selection. */
-export type ResolvedConfig = Required<Config>
+export type ResolvedConfig = Required<Omit<Config, 'idleTimeoutMs' | 'maxIdleWorkers'>> & Config
 /** Loader defaults for the Node PTC provider. */
 export const NodeConfig: z<Config> = z.object({
   executionMode: z.union([z.const('per-call'), z.const('persistent-in-memory'), z.const('vm-script')]).default('persistent-in-memory'),
   scriptPersistence: z.boolean().default(false),
+  idleTimeoutMs: z.number(),
+  maxIdleWorkers: z.number(),
   replScoped: z.boolean(),
   disableNodeApi: z.boolean().default(false),
   timeoutMs: z.number().default(120_000),
@@ -77,6 +89,20 @@ export function resolveReplScoped(config: Pick<Config, 'executionMode' | 'replSc
 }
 
 /**
+ * Resolve idle eviction limits, falling back to the editable defaults in configuration.ts.
+ * @param config - Loader-defaulted fields whose idle limits may be omitted.
+ * @returns Effective `idleTimeoutMs` and `maxIdleWorkers` values (`undefined` disables each limit).
+ */
+export function resolveIdleLimits(
+  config: Pick<Config, 'idleTimeoutMs' | 'maxIdleWorkers'>,
+): { idleTimeoutMs: number | undefined; maxIdleWorkers: number | undefined } {
+  return {
+    idleTimeoutMs: config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+    maxIdleWorkers: config.maxIdleWorkers ?? DEFAULT_MAX_IDLE_WORKERS,
+  }
+}
+
+/**
  * Validate resolved Node limits and paths.
  * @param config - Loader-defaulted fields with the selected executable.
  */
@@ -87,9 +113,11 @@ export function validateConfig(config: ResolvedConfig): void {
   for (const [key, value] of Object.entries(config)) {
     if (typeof value === 'number' && (!Number.isFinite(value) || value <= 0)) throw new Error(`ptc-runtime-node: ${key} must be positive and finite`)
   }
-  for (const key of ['timeoutMs', 'maxTimeoutMs', 'graceMs', 'stopGraceMs'] as const) {
-    if (config[key] > MAX_TIMER_DELAY_MS) throw new Error(`ptc-runtime-node: ${key} exceeds the supported timer range`)
+  for (const key of ['timeoutMs', 'maxTimeoutMs', 'graceMs', 'stopGraceMs', 'idleTimeoutMs'] as const) {
+    if (config[key] !== undefined && config[key] > MAX_TIMER_DELAY_MS) throw new Error(`ptc-runtime-node: ${key} exceeds the supported timer range`)
   }
+  if (config.maxIdleWorkers !== undefined && !Number.isSafeInteger(config.maxIdleWorkers)) throw new Error('ptc-runtime-node: maxIdleWorkers must be an integer')
+  if (config.idleTimeoutMs !== undefined && !Number.isSafeInteger(config.idleTimeoutMs)) throw new Error('ptc-runtime-node: idleTimeoutMs must be an integer')
   if (!Number.isSafeInteger(config.maxOutputBytes) || config.maxOutputBytes < 4) throw new Error('ptc-runtime-node: maxOutputBytes must be an integer of at least 4')
   if (!Number.isSafeInteger(config.maxMessageBytes)) throw new Error('ptc-runtime-node: maxMessageBytes must be an integer')
   if (!Number.isSafeInteger(config.maxPendingCalls)) throw new Error('ptc-runtime-node: maxPendingCalls must be an integer')
