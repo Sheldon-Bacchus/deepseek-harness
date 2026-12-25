@@ -62,6 +62,8 @@ class NodeExecution {
 
   /** Stop every owned process, retaining failed cleanup for a later retry. */
   async dispose(): Promise<void> {
+    for (const timer of this.idle.values()) clearTimeout(timer)
+    this.idle.clear()
     const results = await Promise.allSettled([...this.workers].map(async (worker) => {
       await worker.dispose()
       this.workers.delete(worker)
@@ -99,10 +101,12 @@ class NodeExecution {
       if (worker.policy.sessionId !== spec.sandboxPolicy.sessionId) {
         throw new PtcRuntimeError('persistent PTC: release the retained environment before reusing it from another Session', 'PTC_RUNTIME_CONFLICT')
       }
+      if (owner !== undefined) this.removeIdle(owner)
       if (worker.policy.mode !== spec.sandboxPolicy.mode || worker.policy.workspaceRoot !== spec.sandboxPolicy.workspaceRoot) {
         await worker.dispose()
       }
     }
+    if (owner !== undefined) this.removeIdle(owner)
     // Retained processes keep their launch-time directory grants until release.
     if (!worker || worker.closed) {
       if (worker) this.workers.delete(worker)
@@ -119,7 +123,6 @@ class NodeExecution {
       this.workers.add(worker)
       if (owner !== undefined) this.owners.set(owner, worker)
     }
-    if (owner !== undefined) this.removeIdle(owner)
     try { return await worker.run(spec, bindings) } finally {
       if (worker.cleanupComplete) this.workers.delete(worker)
       else if (owner !== undefined && worker.idle) this.trackIdle(owner)
@@ -134,15 +137,21 @@ class NodeExecution {
   private trackIdle(owner: object): void {
     const { idleTimeoutMs, maxIdleWorkers } = this.config
     if (idleTimeoutMs === undefined && maxIdleWorkers === undefined) return
+    // Delete first so Map insertion order always moves this owner to the LRU tail and clears any stale timer.
+    this.removeIdle(owner)
     const timer = idleTimeoutMs === undefined ? undefined : setTimeout(() => { this.evict(owner) }, idleTimeoutMs).unref()
     this.idle.set(owner, timer)
-    if (maxIdleWorkers !== undefined && this.idle.size > maxIdleWorkers) {
+    while (maxIdleWorkers !== undefined && this.idle.size > maxIdleWorkers) {
       const oldest = this.idle.keys().next()
-      if (!oldest.done) this.evict(oldest.value)
+      if (oldest.done) break
+      // Dequeue before async release so a slow or failing eviction cannot starve newer excess workers.
+      this.removeIdle(oldest.value)
+      this.evict(oldest.value)
     }
   }
 
   private evict(owner: object): void {
+    this.removeIdle(owner)
     void this.release(owner).catch((error: unknown) => { this.ctx.logger.warn(error) })
   }
 
@@ -152,6 +161,7 @@ class NodeExecution {
    * @returns Completion after the owned process and output streams stop.
    */
   async release(owner: object): Promise<void> {
+    this.removeIdle(owner)
     const worker = this.owners.get(owner)
     if (!worker) return
     await worker.dispose()

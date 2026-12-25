@@ -2,7 +2,7 @@
 import z from '@deepseek-ai/schemastery'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import type { LaunchConfig } from './launch.ts'
-import { resolvePersistentExecution } from './configuration.ts'
+import { DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_IDLE_WORKERS, resolvePersistentExecution } from './configuration.ts'
 
 /** Deployment-varying runtime bounds and launch choices. */
 export interface Config {
@@ -12,9 +12,15 @@ export interface Config {
   executionMode?: 'per-call' | 'persistent-in-memory' | 'vm-script'
   /** Retain a Script process and context per stateOwner; only supported with executionMode: vm-script. */
   scriptPersistence?: boolean
-  /** Release retained workers after this many idle milliseconds. Omit to keep them without a time limit. */
+  /**
+   * Release retained workers after this many idle milliseconds; omitted falls back to
+   * `DEFAULT_IDLE_TIMEOUT_MS` in configuration.ts (`undefined`).
+   */
   idleTimeoutMs?: number
-  /** Maximum idle workers per runtime, evicting the least recently used first. Omit for no count limit. */
+  /**
+   * Maximum idle workers per runtime, evicting the least recently used first; omitted falls back to
+   * `DEFAULT_MAX_IDLE_WORKERS` in configuration.ts (`undefined`).
+   */
   maxIdleWorkers?: number
   /**
    * Run persistent-in-memory programs as scoped REPL statements whose later calls receive copies of earlier top-level bindings;
@@ -80,6 +86,20 @@ export const NodeConfig: z<Config> = z.object({
  */
 export function resolveReplScoped(config: Pick<Config, 'executionMode' | 'replScoped'>): boolean {
   return config.replScoped ?? (config.executionMode === 'persistent-in-memory' && resolvePersistentExecution().replScoped)
+}
+
+/**
+ * Resolve idle eviction limits, falling back to the editable defaults in configuration.ts.
+ * @param config - Loader-defaulted fields whose idle limits may be omitted.
+ * @returns Effective `idleTimeoutMs` and `maxIdleWorkers` values (`undefined` disables each limit).
+ */
+export function resolveIdleLimits(
+  config: Pick<Config, 'idleTimeoutMs' | 'maxIdleWorkers'>,
+): { idleTimeoutMs: number | undefined; maxIdleWorkers: number | undefined } {
+  return {
+    idleTimeoutMs: config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+    maxIdleWorkers: config.maxIdleWorkers ?? DEFAULT_MAX_IDLE_WORKERS,
+  }
 }
 
 /**
