@@ -17,7 +17,6 @@ declare module '@deepseek-ai/dsh-llm/types' {
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { Context, FiberState } from '@deepseek-ai/cordis'
-import { AuxiliaryModel, type AuxiliarySlot } from '@deepseek-ai/dsh-auxiliary-model'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-instructions'
 import {
@@ -431,8 +430,13 @@ function ptcAction(
   const { event } = start
   const { data } = event
   const parent = isRecord(exec.parent) ? exec.parent : undefined
+  // Real DSH ToolCallParent is `{ token, host }` (no callId/rootCallId fields).
+  // Validate legacy string/callId shapes when present; otherwise require an opaque token
+  // and verify the logged parent/root chain against the visible native root.
+  const hasLegacyParentId = parent === undefined ? typeof exec.parent === 'string' : 'callId' in parent
   const parentCallId = parent === undefined ? exec.parent : parent['callId']
   const parentRootCallId = parent === undefined ? undefined : parent['rootCallId']
+  const hasOpaqueToken = parent !== undefined && parent['token'] !== undefined
   if (!visibleParentKeys.has(scopedCallKey(start.step, event.data.parentCallId))
     || event.data.rootCallId !== exec.rootCallId
     || event.data.name !== exec.name
@@ -446,9 +450,13 @@ function ptcAction(
     || rootCall.data.callId !== exec.rootCallId) {
     throw new Error('auto-review: the pending PTC call disagrees with its visible native root')
   }
-  if (parentCallId !== data.parentCallId
-    || (parentRootCallId !== undefined && parentRootCallId !== exec.rootCallId)) {
-    throw new Error('auto-review: the pending PTC call disagrees with its real parent chain')
+  if (hasLegacyParentId) {
+    if (parentCallId !== data.parentCallId
+      || (parentRootCallId !== undefined && parentRootCallId !== exec.rootCallId)) {
+      throw new Error('auto-review: the pending PTC call disagrees with its real parent chain')
+    }
+  } else if (!hasOpaqueToken) {
+    throw new Error('auto-review: the pending PTC call is missing its real parent chain')
   }
   if (exec.schema === undefined || exec.schema.name !== exec.name) {
     throw new Error('auto-review: the pending PTC binding schema is missing or inconsistent')
@@ -808,7 +816,11 @@ function snapshotAutoReview(
   }
   addPendingId(exec.rootCallId)
   addPendingId(exec.callId)
-  // `exec.parent`, when present, is the parent execution (or its call id).
+  // `exec.parent` in DSH is `ToolCallParent { token, host }` (no callId/rootCallId).
+  // Still include the logged parentCallId when present so parent-chain quarantines escalate.
+  if (currentPtcStart !== undefined) {
+    addPendingId(currentPtcStart.event.data.parentCallId)
+  }
   if (isRecord(exec.parent)) {
     addPendingId(exec.parent['callId'])
     addPendingId(exec.parent['rootCallId'])
@@ -954,10 +966,9 @@ async function readDecision(stream: AsyncIterable<StreamChunk>): Promise<AutoRev
   return parseDecision(final.text)
 }
 
-/** Review one frozen pending action with the fixed policy and selected review model. */
+/** Review one frozen pending action with the fixed policy and current LLM route. */
 async function classifyRisk(
   ctx: Context,
-  slot: AuxiliarySlot,
   agent: Agent,
   exec: ToolExecution,
   signal: AbortSignal,
@@ -976,19 +987,19 @@ async function classifyRisk(
       reason: 'Unattributed or ambiguous session-log entries affect this call; manual approval is required',
     }
   }
-  const { route, configure } = await slot.resolve({ provider: snapshot.provider, model: snapshot.model }, signal)
-  const prepared = await ctx.llm.prepareCall({ ...route, temperature: 0 }, signal, configure)
-  // The review prompt stays outside the Session log.
+  // This review prompt is sent only through ctx.llm.stream and never enters a Session log.
   // The Session id also supplies provider routing and request-extension identity.
   const options: GenerateOptions = deepFreeze({
-    ...prepared.config,
+    provider: snapshot.provider,
+    model: snapshot.model,
     system: REVIEW_POLICY,
     messages: reviewMessages(snapshot),
+    temperature: 0,
     sessionId: agent.session.id,
     purpose: 'auto-review',
     signal,
   })
-  return readDecision(prepared.stream(options))
+  return readDecision(ctx.llm.stream(options))
 }
 
 /** Materialize the fixed model-facing final Auto denial plus optional UI detail. */
@@ -1031,13 +1042,6 @@ function failed(exec: ToolExecution, error: unknown): PreToolDecision {
 export function apply(ctx: Context): void {
   // Retain the injected service while this context drains on disposal.
   const permissionPresets = ctx.permissionPresets
-  const slot = AuxiliaryModel.bindSlot(ctx, {
-    id: 'auto-review', defaultModel: 'primary', defaultEffort: 'inherit', notice: 'fullAccess',
-    label: {
-      en: 'Auto review', zh: '自动审查', ja: '自動レビュー', de: 'Automatische Prüfung',
-      es: 'Revisión automática', fr: 'Vérification automatique', pt: 'Revisão automática', ru: 'Автопроверка',
-    },
-  })
   let accepting = true
   const active = new Set<Promise<void>>()
   const shownBySession = new WeakMap<Session, ShownSchemas>()
@@ -1065,7 +1069,7 @@ export function apply(ctx: Context): void {
           shown = new Map()
           shownBySession.set(agent.session, shown)
         }
-        const review = await classifyRisk(ctx, slot, agent, exec, signal, shown).then(
+        const review = await classifyRisk(ctx, agent, exec, signal, shown).then(
           decision => ({ ok: true as const, decision }),
           (error: unknown) => ({ ok: false as const, error }),
         )
